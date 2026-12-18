@@ -358,6 +358,142 @@ fn float_to_pcm16_soft(sample: f32) -> i16 {
     (limited * 31500.0).clamp(-32768.0, 32767.0) as i16
 }
 
+const OUTPUT_SAMPLE_RATE_HZ: u32 = 48_000;
+/// ~-46 dBFS: above decoder dither/ringing, below audible speech onset.
+const SILENCE_THRESHOLD: i16 = 164;
+/// Keep a short natural head/tail around speech so trimmed edges do not click.
+const LEADING_SILENCE_MS: u32 = 20;
+const TRAILING_SILENCE_MS: u32 = 50;
+/// Edge Read Aloud bakes ~0.9s of silence between sentences into one request.
+/// Cap that down to a natural reading pause while preserving shorter commas/breaths.
+const MAX_INTERNAL_SILENCE_MS: u32 = 250;
+
+fn samples_for_ms(sample_rate_hz: u32, milliseconds: u32) -> usize {
+    (sample_rate_hz as u64 * milliseconds as u64 / 1000) as usize
+}
+
+/// Streaming PCM16 silence trimmer for Edge TTS output.
+///
+/// Edge Read Aloud adds roughly 0.15-0.2s of leading silence and ~0.8s of
+/// trailing silence to every synthesis request. Android TTS clients such as
+/// Librera often synthesize sentence-by-sentence, so playing that PCM verbatim
+/// creates an excessive pause after every full stop. This trimmer keeps only a
+/// short head/tail pad and caps long internal silences without buffering the
+/// whole utterance.
+struct PcmSilenceTrimmer {
+    silence_threshold: i16,
+    leading_pad_samples: usize,
+    trailing_pad_samples: usize,
+    max_internal_silence_samples: usize,
+    pending_silence: Vec<i16>,
+    has_speech: bool,
+}
+
+impl PcmSilenceTrimmer {
+    fn new(sample_rate_hz: u32) -> Self {
+        let max_internal_silence_samples = samples_for_ms(sample_rate_hz, MAX_INTERNAL_SILENCE_MS);
+        Self {
+            silence_threshold: SILENCE_THRESHOLD,
+            leading_pad_samples: samples_for_ms(sample_rate_hz, LEADING_SILENCE_MS),
+            trailing_pad_samples: samples_for_ms(sample_rate_hz, TRAILING_SILENCE_MS),
+            max_internal_silence_samples,
+            pending_silence: Vec::with_capacity(max_internal_silence_samples),
+            has_speech: false,
+        }
+    }
+
+    fn process(&mut self, input: &[i16], out: &mut Vec<i16>) {
+        for &sample in input {
+            let is_silence = sample.unsigned_abs() <= self.silence_threshold as u16;
+            if is_silence {
+                let limit = if self.has_speech {
+                    self.max_internal_silence_samples
+                } else {
+                    self.leading_pad_samples
+                };
+                if self.pending_silence.len() < limit {
+                    self.pending_silence.push(sample);
+                }
+                continue;
+            }
+
+            out.extend_from_slice(&self.pending_silence);
+            self.pending_silence.clear();
+            self.has_speech = true;
+            out.push(sample);
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<i16>) {
+        if self.has_speech && !self.pending_silence.is_empty() {
+            let keep = self.pending_silence.len().min(self.trailing_pad_samples);
+            out.extend_from_slice(&self.pending_silence[..keep]);
+        }
+        self.pending_silence.clear();
+        self.has_speech = false;
+    }
+}
+
+struct PcmEmitter<'a> {
+    session: &'a SynthesisSession,
+    trimmer: PcmSilenceTrimmer,
+    first_pcm_logged: bool,
+    start: Instant,
+    request_id: &'a str,
+    source: &'static str,
+}
+
+impl<'a> PcmEmitter<'a> {
+    fn new(
+        session: &'a SynthesisSession,
+        request_id: &'a str,
+        start: Instant,
+        source: &'static str,
+    ) -> Self {
+        Self {
+            session,
+            trimmer: PcmSilenceTrimmer::new(OUTPUT_SAMPLE_RATE_HZ),
+            first_pcm_logged: false,
+            start,
+            request_id,
+            source,
+        }
+    }
+
+    fn push(&mut self, samples: &[i16]) {
+        let mut trimmed = Vec::with_capacity(samples.len());
+        self.trimmer.process(samples, &mut trimmed);
+        self.emit(&trimmed);
+    }
+
+    fn finish(&mut self) {
+        let mut trimmed = Vec::with_capacity(self.trimmer.trailing_pad_samples);
+        self.trimmer.finish(&mut trimmed);
+        self.emit(&trimmed);
+    }
+
+    fn emit(&mut self, samples: &[i16]) {
+        if samples.is_empty() {
+            return;
+        }
+        if !self.first_pcm_logged {
+            self.first_pcm_logged = true;
+            log_latency(&format!(
+                "request={} first {} PCM frame in {}ms samples={}",
+                self.request_id,
+                self.source,
+                self.start.elapsed().as_millis(),
+                samples.len()
+            ));
+        }
+        let mut pcm_bytes = Vec::with_capacity(samples.len() * 2);
+        for &sample in samples {
+            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        self.session.push_pcm(&pcm_bytes);
+    }
+}
+
 fn for_each_webm_frame(
     spec: &MatroskaSpec,
     mut on_frame: impl FnMut(&[u8]) -> Result<(), String>,
@@ -420,11 +556,15 @@ fn spawn_synthesis_worker(
                 stopped: Arc::clone(&decoder_stop),
             };
 
-            let mut first_pcm_logged = false;
-
             if let Some(config) = beatrice_config_clone.filter(|c| c.enabled) {
                 let beatrice_load_start = Instant::now();
-                let mut beatrice_inst = match beatrice::new(&config.model_path, 24000.0, 48000.0, 1, 1) {
+                let mut beatrice_inst = match beatrice::new(
+                    &config.model_path,
+                    24000.0,
+                    OUTPUT_SAMPLE_RATE_HZ as f64,
+                    1,
+                    1,
+                ) {
                     Ok(b) => b,
                     Err(error) => {
                         decoder_session.fail(format!("Beatrice model load failed: {error}"));
@@ -452,6 +592,12 @@ fn spawn_synthesis_worker(
 
                 let mut sample_buffer = VecDeque::new();
                 const HOP_SIZE: usize = 240; // 240 samples @ 24kHz = 10ms
+                let mut pcm_emitter = PcmEmitter::new(
+                    &decoder_session,
+                    &decoder_request_id,
+                    decoder_start,
+                    "Beatrice",
+                );
 
                 let mut process_samples = |samples: &[f32]| -> Result<(), String> {
                     for &sample in samples {
@@ -464,20 +610,9 @@ fn spawn_synthesis_worker(
                         }
                         match beatrice_inst.infer(&hop) {
                             Ok(out_samples) => {
-                                let mut pcm_bytes = Vec::with_capacity(out_samples.len() * 2);
-                                for sample in out_samples {
-                                    let pcm_sample = float_to_pcm16_soft(sample);
-                                    pcm_bytes.extend_from_slice(&pcm_sample.to_le_bytes());
-                                }
-                                if !first_pcm_logged {
-                                    first_pcm_logged = true;
-                                    log_latency(&format!(
-                                        "request={decoder_request_id} first Beatrice PCM frame in {}ms samples={}",
-                                        decoder_start.elapsed().as_millis(),
-                                        pcm_bytes.len() / 2
-                                    ));
-                                }
-                                decoder_session.push_pcm(&pcm_bytes);
+                                let pcm_samples: Vec<i16> =
+                                    out_samples.into_iter().map(float_to_pcm16_soft).collect();
+                                pcm_emitter.push(&pcm_samples);
                             }
                             Err(error) => {
                                 return Err(format!("Beatrice inference error: {error}"));
@@ -558,6 +693,8 @@ fn spawn_synthesis_worker(
                     }
                 }
 
+                drop(process_samples);
+
                 if !sample_buffer.is_empty() && !decoder_stop.load(Ordering::SeqCst) {
                     let mut hop = [0.0f32; HOP_SIZE];
                     let mut idx = 0;
@@ -568,19 +705,22 @@ fn spawn_synthesis_worker(
                         }
                     }
                     if let Ok(out_samples) = beatrice_inst.infer(&hop) {
-                        let mut pcm_bytes = Vec::with_capacity(out_samples.len() * 2);
-                        for sample in out_samples {
-                            let pcm_sample = float_to_pcm16_soft(sample);
-                            pcm_bytes.extend_from_slice(&pcm_sample.to_le_bytes());
-                        }
-                        decoder_session.push_pcm(&pcm_bytes);
+                        let pcm_samples: Vec<i16> =
+                            out_samples.into_iter().map(float_to_pcm16_soft).collect();
+                        pcm_emitter.push(&pcm_samples);
                     }
+                }
+                if !decoder_stop.load(Ordering::SeqCst) {
+                    pcm_emitter.finish();
                 }
                 decoder_session.finish();
             } else {
                 match codec {
                     AudioCodec::WebmOpus => {
-                        let mut opus_dec = match OpusDecoder::new(48000, Channels::Mono) {
+                        let mut opus_dec = match OpusDecoder::new(
+                            OUTPUT_SAMPLE_RATE_HZ,
+                            Channels::Mono,
+                        ) {
                             Ok(dec) => dec,
                             Err(error) => {
                                 decoder_session.fail(format!("Opus decoder init error: {error}"));
@@ -588,6 +728,12 @@ fn spawn_synthesis_worker(
                             }
                         };
                         let mut i16_buf = vec![0i16; 5760 * 2];
+                        let mut pcm_emitter = PcmEmitter::new(
+                            &decoder_session,
+                            &decoder_request_id,
+                            decoder_start,
+                            "Opus",
+                        );
                         let iter = WebmIterator::new(reader, &[]);
                         for tag in iter {
                             if decoder_stop.load(Ordering::SeqCst) {
@@ -598,19 +744,7 @@ fn spawn_synthesis_worker(
                                     let res = for_each_webm_frame(spec, |frame_data| {
                                         match opus_dec.decode(frame_data, &mut i16_buf, false) {
                                             Ok(samples_decoded) => {
-                                                let mut pcm_bytes = Vec::with_capacity(samples_decoded * 2);
-                                                for &sample in &i16_buf[..samples_decoded] {
-                                                    pcm_bytes.extend_from_slice(&sample.to_le_bytes());
-                                                }
-                                                if !first_pcm_logged {
-                                                    first_pcm_logged = true;
-                                                    log_latency(&format!(
-                                                        "request={decoder_request_id} first Opus PCM frame in {}ms samples={}",
-                                                        decoder_start.elapsed().as_millis(),
-                                                        pcm_bytes.len() / 2
-                                                    ));
-                                                }
-                                                decoder_session.push_pcm(&pcm_bytes);
+                                                pcm_emitter.push(&i16_buf[..samples_decoded]);
                                                 Ok(())
                                             }
                                             Err(err) => Err(format!("Opus decode error: {err}")),
@@ -629,11 +763,20 @@ fn spawn_synthesis_worker(
                                 }
                             }
                         }
+                        if !decoder_stop.load(Ordering::SeqCst) {
+                            pcm_emitter.finish();
+                        }
                         decoder_session.finish();
                     }
                     AudioCodec::Mp3 => {
                         let mut mp3_decoder = Mp3Decoder::new(reader);
                         let mut last_sample: i16 = 0;
+                        let mut pcm_emitter = PcmEmitter::new(
+                            &decoder_session,
+                            &decoder_request_id,
+                            decoder_start,
+                            "MP3",
+                        );
                         loop {
                             if decoder_stop.load(Ordering::SeqCst) {
                                 decoder_session.finish();
@@ -649,32 +792,24 @@ fn spawn_synthesis_worker(
                                         frame.data
                                     };
 
-                                    let mut pcm_bytes = Vec::with_capacity(mono_samples.len() * 4);
+                                    let mut pcm_samples =
+                                        Vec::with_capacity(mono_samples.len() * 2);
                                     if frame.sample_rate == 24000 {
                                         // Linear interpolation 24kHz -> 48kHz
                                         for &s in &mono_samples {
-                                            let mid = (((last_sample as i32 + s as i32) / 2) as i16).to_le_bytes();
-                                            pcm_bytes.extend_from_slice(&mid);
-                                            pcm_bytes.extend_from_slice(&s.to_le_bytes());
+                                            let mid = ((last_sample as i32 + s as i32) / 2) as i16;
+                                            pcm_samples.push(mid);
+                                            pcm_samples.push(s);
                                             last_sample = s;
                                         }
                                     } else {
-                                        for s in mono_samples {
-                                            pcm_bytes.extend_from_slice(&s.to_le_bytes());
-                                        }
+                                        pcm_samples.extend_from_slice(&mono_samples);
                                     }
 
-                                    if !first_pcm_logged {
-                                        first_pcm_logged = true;
-                                        log_latency(&format!(
-                                            "request={decoder_request_id} first PCM frame in {}ms samples={}",
-                                            decoder_start.elapsed().as_millis(),
-                                            pcm_bytes.len() / 2
-                                        ));
-                                    }
-                                    decoder_session.push_pcm(&pcm_bytes);
+                                    pcm_emitter.push(&pcm_samples);
                                 }
                                 Err(Mp3Error::Eof) => {
+                                    pcm_emitter.finish();
                                     decoder_session.finish();
                                     break;
                                 }
@@ -1128,5 +1263,86 @@ mod tests {
         assert!(total_bytes > 0, "Expected PCM bytes to be synthesized and decoded");
         assert!(session.last_error().is_none(), "Expected no error, got: {:?}", session.last_error());
     }
-}
 
+    #[test]
+    fn silence_trimmer_trims_edges_and_caps_internal_pauses() {
+        let sample_rate = OUTPUT_SAMPLE_RATE_HZ;
+        let lead_samples = samples_for_ms(sample_rate, LEADING_SILENCE_MS);
+        let trailing_samples = samples_for_ms(sample_rate, TRAILING_SILENCE_MS);
+        let internal_samples = samples_for_ms(sample_rate, MAX_INTERNAL_SILENCE_MS);
+        let speech_len = samples_for_ms(sample_rate, 100);
+        let speech = vec![2_000i16; speech_len];
+        // Edge silence is near-zero dither, not always exact zeros.
+        let long_silence = vec![1i16; samples_for_ms(sample_rate, 1_000)];
+
+        let mut input = Vec::new();
+        input.extend_from_slice(&long_silence);
+        input.extend_from_slice(&speech);
+        input.extend_from_slice(&long_silence);
+        input.extend_from_slice(&speech);
+        input.extend_from_slice(&long_silence);
+
+        let mut trimmer = PcmSilenceTrimmer::new(sample_rate);
+        let mut output = Vec::new();
+        for chunk in input.chunks(960) {
+            trimmer.process(chunk, &mut output);
+        }
+        trimmer.finish(&mut output);
+
+        assert_eq!(
+            output.len(),
+            lead_samples + speech_len + internal_samples + speech_len + trailing_samples
+        );
+        assert!(output[..lead_samples].iter().all(|&s| s == 1));
+        assert!(
+            output[lead_samples..lead_samples + speech_len]
+                .iter()
+                .all(|&s| s == 2_000)
+        );
+        assert!(
+            output[lead_samples + speech_len..lead_samples + speech_len + internal_samples]
+                .iter()
+                .all(|&s| s == 1)
+        );
+        assert!(
+            output[output.len() - trailing_samples..]
+                .iter()
+                .all(|&s| s == 1)
+        );
+    }
+
+    #[test]
+    fn silence_trimmer_preserves_short_internal_pauses() {
+        let sample_rate = OUTPUT_SAMPLE_RATE_HZ;
+        let speech = vec![2_000i16; samples_for_ms(sample_rate, 100)];
+        let short_pause = vec![0i16; samples_for_ms(sample_rate, 100)];
+        let mut input = vec![0i16; samples_for_ms(sample_rate, 500)];
+        input.extend_from_slice(&speech);
+        input.extend_from_slice(&short_pause);
+        input.extend_from_slice(&speech);
+        input.extend_from_slice(&vec![0i16; samples_for_ms(sample_rate, 500)]);
+
+        let mut trimmer = PcmSilenceTrimmer::new(sample_rate);
+        let mut output = Vec::new();
+        trimmer.process(&input, &mut output);
+        trimmer.finish(&mut output);
+
+        assert_eq!(
+            output.len(),
+            samples_for_ms(sample_rate, LEADING_SILENCE_MS)
+                + speech.len()
+                + short_pause.len()
+                + speech.len()
+                + samples_for_ms(sample_rate, TRAILING_SILENCE_MS)
+        );
+    }
+
+    #[test]
+    fn silence_trimmer_drops_silence_only_audio() {
+        let mut trimmer = PcmSilenceTrimmer::new(OUTPUT_SAMPLE_RATE_HZ);
+        let mut output = Vec::new();
+        trimmer.process(&vec![1i16; OUTPUT_SAMPLE_RATE_HZ as usize], &mut output);
+        trimmer.finish(&mut output);
+        assert!(output.is_empty());
+    }
+}
