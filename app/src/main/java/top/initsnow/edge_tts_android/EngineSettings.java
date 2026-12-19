@@ -7,14 +7,16 @@ import androidx.preference.PreferenceManager;
 
 public final class EngineSettings {
     public static final String DEFAULT_VOICE_NAME = "zh-CN-XiaoyiNeural";
-    public static final int DEFAULT_SENTENCE_PAUSE_MS = 200;
+    public static final boolean DEFAULT_CUSTOM_SENTENCE_PAUSE_ENABLED = false;
+    public static final int DEFAULT_SENTENCE_PAUSE_MS = 250;
     public static final int MIN_SENTENCE_PAUSE_MS = 50;
-    public static final int MAX_SENTENCE_PAUSE_MS = 600;
+    public static final int MAX_SENTENCE_PAUSE_MS = 800;
     public static final int SENTENCE_PAUSE_STEP_MS = 25;
     private static final String KEY_DEFAULT_VOICE = "default_voice";
     private static final String KEY_RATE = "default_rate";
     private static final String KEY_VOLUME = "default_volume";
     private static final String KEY_PITCH = "default_pitch";
+    private static final String KEY_CUSTOM_SENTENCE_PAUSE_ENABLED = "custom_sentence_pause_enabled";
     private static final String KEY_SENTENCE_PAUSE_MS = "sentence_pause_ms";
     private static final String KEY_TEST_TEXT = "test_text";
     private static final String KEY_BEATRICE_ENABLED = "beatrice_enabled";
@@ -49,6 +51,19 @@ public final class EngineSettings {
 
     public String getDefaultPitch() {
         return sharedPreferences.getString(KEY_PITCH, "+0Hz");
+    }
+
+    public boolean isCustomSentencePauseEnabled() {
+        return sharedPreferences.getBoolean(
+                KEY_CUSTOM_SENTENCE_PAUSE_ENABLED,
+                DEFAULT_CUSTOM_SENTENCE_PAUSE_ENABLED
+        );
+    }
+
+    public void setCustomSentencePauseEnabled(boolean enabled) {
+        sharedPreferences.edit()
+                .putBoolean(KEY_CUSTOM_SENTENCE_PAUSE_ENABLED, enabled)
+                .apply();
     }
 
     public int getSentencePauseMs() {
@@ -146,7 +161,8 @@ public final class EngineSettings {
             String volume,
             String pitch,
             String testText,
-            int sentencePauseMs
+            int sentencePauseMs,
+            boolean customSentencePauseEnabled
     ) {
         sharedPreferences.edit()
                 .putString(KEY_DEFAULT_VOICE, voice)
@@ -155,6 +171,7 @@ public final class EngineSettings {
                 .putString(KEY_PITCH, pitch)
                 .putString(KEY_TEST_TEXT, testText)
                 .putInt(KEY_SENTENCE_PAUSE_MS, normalizeSentencePauseMs(sentencePauseMs))
+                .putBoolean(KEY_CUSTOM_SENTENCE_PAUSE_ENABLED, customSentencePauseEnabled)
                 .apply();
     }
 

@@ -7,7 +7,7 @@
     <string name="status_synthesizing">Synthesizing audio…</string>
     <string name="status_playing_voice">Playing audio…</string>
     <string name="status_error_format">Error: %1$s</string>
-    <string name="default_test_text">Hello from Edge TTS on Android.</string>
+    <string name="default_test_text">Hello from Edge TTS. This is a sentence pause test.</string>
     <string name="voice_label">Default voice</string>
     <string name="voice_picker_title">Choose voice</string>
     <string name="voice_picker_search_hint">Search voices</string>
@@ -18,9 +18,14 @@
     <string name="rate_label">Rate</string>
     <string name="volume_label">Volume</string>
     <string name="pitch_label">Pitch</string>
+    <string name="custom_sentence_pause_label">Custom sentence pause</string>
+    <string name="use_edge_default_pauses">Use Edge TTS default pauses</string>
     <string name="sentence_pause_label">Pause after sentences</string>
     <string name="sentence_pause_value">%1$d ms</string>
-    <string name="sentence_pause_helper">Silence kept between sentences (50–600 ms).</string>
+    <string name="sentence_pause_helper">Off uses Edge TTS default pauses. On keeps 50–800 ms after each sentence.</string>
+    <string name="test_sentence_pause">Test sentence pause</string>
+    <string name="pause_test_first">This is the first sentence.</string>
+    <string name="pause_test_second">This is the second sentence.</string>
     <string name="refresh_voices">Refresh voices</string>
     <string name="test_voice">Test voice</string>
     <string name="open_system_tts_settings">Open system TTS settings</string>

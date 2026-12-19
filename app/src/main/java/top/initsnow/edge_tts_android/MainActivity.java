@@ -39,6 +39,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class MainActivity extends AppCompatActivity {
     private final ExecutorService executorService = Executors.newSingleThreadExecutor();
@@ -50,8 +51,10 @@ public final class MainActivity extends AppCompatActivity {
     private TextInputEditText rateEditText;
     private TextInputEditText volumeEditText;
     private TextInputEditText pitchEditText;
+    private MaterialSwitch customSentencePauseSwitch;
     private Slider sentencePauseSlider;
     private TextView sentencePauseValueText;
+    private TextView sentencePauseHelperText;
     private TextInputEditText testTextEditText;
 
     private MaterialSwitch beatriceSwitch;
@@ -103,7 +106,8 @@ public final class MainActivity extends AppCompatActivity {
                         textOf(volumeEditText, "+0%"),
                         textOf(pitchEditText, "+0Hz"),
                         textOf(testTextEditText, getString(R.string.default_test_text)),
-                        sentencePauseMs()
+                        sentencePauseMs(),
+                        customSentencePauseSwitch.isChecked()
                 );
                 bindSelectedVoice(voiceShortName);
             }
@@ -126,12 +130,15 @@ public final class MainActivity extends AppCompatActivity {
         rateEditText = findViewById(R.id.rateEditText);
         volumeEditText = findViewById(R.id.volumeEditText);
         pitchEditText = findViewById(R.id.pitchEditText);
+        customSentencePauseSwitch = findViewById(R.id.customSentencePauseSwitch);
         sentencePauseSlider = findViewById(R.id.sentencePauseSlider);
         sentencePauseValueText = findViewById(R.id.sentencePauseValueText);
+        sentencePauseHelperText = findViewById(R.id.sentencePauseHelperText);
         testTextEditText = findViewById(R.id.testTextEditText);
 
         MaterialButton openVoicePickerButton = findViewById(R.id.openVoicePickerButton);
         MaterialButton saveButton = findViewById(R.id.saveSettingsButton);
+        MaterialButton testPauseButton = findViewById(R.id.testPauseButton);
         MaterialButton testButton = findViewById(R.id.testVoiceButton);
         MaterialButton openSettingsButton = findViewById(R.id.openSystemSettingsButton);
 
@@ -151,9 +158,15 @@ public final class MainActivity extends AppCompatActivity {
         sentencePauseSlider.addOnChangeListener((slider, value, fromUser) -> {
             int pauseMs = EngineSettings.normalizeSentencePauseMs(Math.round(value));
             updateSentencePauseValue(pauseMs);
-            if (fromUser) {
-                engineSettings.setSentencePauseMs(pauseMs);
-            }
+            engineSettings.setSentencePauseMs(pauseMs);
+        });
+
+        boolean customSentencePauseEnabled = engineSettings.isCustomSentencePauseEnabled();
+        customSentencePauseSwitch.setChecked(customSentencePauseEnabled);
+        applyCustomSentencePauseEnabled(customSentencePauseEnabled);
+        customSentencePauseSwitch.setOnCheckedChangeListener((button, checked) -> {
+            applyCustomSentencePauseEnabled(checked);
+            engineSettings.setCustomSentencePauseEnabled(checked);
         });
 
         openVoicePickerButton.setOnClickListener(view -> openVoicePicker());
@@ -161,6 +174,7 @@ public final class MainActivity extends AppCompatActivity {
             saveSettings();
             Toast.makeText(this, R.string.settings_saved, Toast.LENGTH_SHORT).show();
         });
+        testPauseButton.setOnClickListener(view -> testSentencePause());
         testButton.setOnClickListener(view -> testVoice());
         openSettingsButton.setOnClickListener(view -> openSystemTtsSettings());
 
@@ -225,6 +239,17 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onPause() {
+        if (sentencePauseSlider != null) {
+            engineSettings.setSentencePauseMs(sentencePauseMs());
+        }
+        if (customSentencePauseSwitch != null) {
+            engineSettings.setCustomSentencePauseEnabled(customSentencePauseSwitch.isChecked());
+        }
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
         if (textToSpeech != null) {
             textToSpeech.shutdown();
@@ -263,7 +288,8 @@ public final class MainActivity extends AppCompatActivity {
                 textOf(volumeEditText, "+0%"),
                 textOf(pitchEditText, "+0Hz"),
                 textOf(testTextEditText, getString(R.string.default_test_text)),
-                sentencePauseMs()
+                sentencePauseMs(),
+                customSentencePauseSwitch.isChecked()
         );
         int selectedSpeakerId = 0;
         int pos = beatriceSpeakerSpinner.getSelectedItemPosition();
@@ -395,6 +421,17 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void testVoice() {
+        testVoiceTexts(textOf(testTextEditText, getString(R.string.default_test_text)));
+    }
+
+    private void testSentencePause() {
+        testVoiceTexts(
+                getString(R.string.pause_test_first),
+                getString(R.string.pause_test_second)
+        );
+    }
+
+    private void testVoiceTexts(String... texts) {
         if (voices.isEmpty()) {
             setStatus(getString(R.string.default_voice_missing));
             return;
@@ -415,6 +452,7 @@ public final class MainActivity extends AppCompatActivity {
                     runOnUiThread(() -> setStatus(getString(R.string.status_error_format, "TTS init failed (" + status + ")")));
                     return;
                 }
+                final AtomicInteger remaining = new AtomicInteger(texts.length);
                 textToSpeech.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                     @Override
                     public void onStart(String utteranceId) {
@@ -423,7 +461,9 @@ public final class MainActivity extends AppCompatActivity {
 
                     @Override
                     public void onDone(String utteranceId) {
-                        runOnUiThread(() -> setStatus(getString(R.string.test_completed)));
+                        if (remaining.decrementAndGet() <= 0) {
+                            runOnUiThread(() -> setStatus(getString(R.string.test_completed)));
+                        }
                     }
 
                     @Override
@@ -461,15 +501,24 @@ public final class MainActivity extends AppCompatActivity {
                 }
                 textToSpeech.setPitch(parseAndroidPitch(textOf(pitchEditText, "+0Hz")));
                 textToSpeech.setSpeechRate(parseAndroidRate(textOf(rateEditText, "+0%")));
-                int speakStatus = textToSpeech.speak(
-                        textOf(testTextEditText, getString(R.string.default_test_text)),
-                        TextToSpeech.QUEUE_FLUSH,
-                        null,
-                        "main-activity-preview"
-                );
-                if (speakStatus != TextToSpeech.SUCCESS) {
-                    runOnUiThread(() -> setStatus(getString(R.string.status_error_format, "Speak request failed (" + speakStatus + ")")));
-                    return;
+                for (int index = 0; index < texts.length; index++) {
+                    int queueMode = index == 0
+                            ? TextToSpeech.QUEUE_FLUSH
+                            : TextToSpeech.QUEUE_ADD;
+                    int speakStatus = textToSpeech.speak(
+                            texts[index],
+                            queueMode,
+                            null,
+                            "main-activity-preview-" + index
+                    );
+                    if (speakStatus != TextToSpeech.SUCCESS) {
+                        final int failedStatus = speakStatus;
+                        runOnUiThread(() -> setStatus(getString(
+                                R.string.status_error_format,
+                                "Speak request failed (" + failedStatus + ")"
+                        )));
+                        return;
+                    }
                 }
                 runOnUiThread(() -> setStatus(getString(R.string.status_synthesizing)));
             } catch (RuntimeException exception) {
@@ -542,6 +591,15 @@ public final class MainActivity extends AppCompatActivity {
         }
         statusCard.setVisibility(View.VISIBLE);
         statusView.setText(status);
+    }
+
+    private void applyCustomSentencePauseEnabled(boolean enabled) {
+        sentencePauseSlider.setEnabled(enabled);
+        sentencePauseSlider.setAlpha(enabled ? 1.0f : 0.4f);
+        sentencePauseValueText.setAlpha(enabled ? 1.0f : 0.4f);
+        sentencePauseHelperText.setText(enabled
+                ? R.string.sentence_pause_helper
+                : R.string.use_edge_default_pauses);
     }
 
     private void updateSentencePauseValue(int pauseMs) {

@@ -163,10 +163,12 @@ public final class EdgeTtsService extends TextToSpeechService {
             String pitch = mapPitch(request.getPitch(), settings().getDefaultPitch());
             String volume = settings().getDefaultVolume();
             String beatriceConfigJson = settings().buildBeatriceConfigJson();
-            int sentencePauseMs = settings().getSentencePauseMs();
+            boolean customSentencePause = settings().isCustomSentencePauseEnabled();
+            int sentencePauseMs = customSentencePause ? settings().getSentencePauseMs() : 0;
             logLatency("request=" + requestId
                     + " onSynthesizeText textChars=" + text.length()
                     + " voice=" + selectedVoice
+                    + " customSentencePause=" + customSentencePause
                     + " sentencePauseMs=" + sentencePauseMs
                     + " beatriceEnabled=" + (beatriceConfigJson != null));
 
@@ -283,15 +285,15 @@ public final class EdgeTtsService extends TextToSpeechService {
     }
 
     private String resolveVoiceName(SynthesisRequest request, List<VoiceInfo> voices) {
-        String configuredVoice = settings().getDefaultVoice();
-        if (configuredVoice != null && !configuredVoice.isEmpty()
-                && repository().findByShortName(voices, configuredVoice) != null) {
-            return configuredVoice;
-        }
         String requestedVoice = request.getVoiceName();
         if (requestedVoice != null && !requestedVoice.isEmpty()
                 && repository().findByShortName(voices, requestedVoice) != null) {
             return requestedVoice;
+        }
+        String configuredVoice = settings().getDefaultVoice();
+        if (configuredVoice != null && !configuredVoice.isEmpty()
+                && repository().findByShortName(voices, configuredVoice) != null) {
+            return configuredVoice;
         }
         VoiceInfo resolved = repository().findBestVoice(
                 voices,

@@ -10,6 +10,6 @@ public final class EngineSettingsTest {
         assertEquals(50, EngineSettings.normalizeSentencePauseMs(0));
         assertEquals(200, EngineSettings.normalizeSentencePauseMs(200));
         assertEquals(75, EngineSettings.normalizeSentencePauseMs(70));
-        assertEquals(600, EngineSettings.normalizeSentencePauseMs(1000));
+        assertEquals(800, EngineSettings.normalizeSentencePauseMs(1000));
     }
 }

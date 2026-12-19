@@ -73,8 +73,8 @@ android {
         applicationId = "top.initsnow.edge_tts_android"
         minSdk = 24
         targetSdk = 36
-        versionCode = 9
-        versionName = "0.1.9"
+        versionCode = 10
+        versionName = "0.1.10"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

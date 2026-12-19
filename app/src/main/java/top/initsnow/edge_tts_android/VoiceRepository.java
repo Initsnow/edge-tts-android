@@ -81,6 +81,7 @@ public final class VoiceRepository {
                     JSONObject object = array.getJSONObject(index);
                     voices.add(VoiceInfo.fromJson(object));
                 }
+                voices = mergeFallbackVoices(voices);
                 voices.sort(Comparator
                         .comparing(VoiceInfo::getLocaleTag)
                         .thenComparing(VoiceInfo::getShortName));
@@ -186,6 +187,7 @@ public final class VoiceRepository {
             for (int index = 0; index < array.length(); index++) {
                 voices.add(VoiceInfo.fromJson(array.getJSONObject(index)));
             }
+            voices = mergeFallbackVoices(voices);
             voices.sort(Comparator
                     .comparing(VoiceInfo::getLocaleTag)
                     .thenComparing(VoiceInfo::getShortName));
@@ -193,6 +195,19 @@ public final class VoiceRepository {
         } catch (JSONException exception) {
             throw new IOException("failed to parse cached voice list", exception);
         }
+    }
+
+    private List<VoiceInfo> mergeFallbackVoices(List<VoiceInfo> voices) {
+        Map<String, VoiceInfo> byShortName = new HashMap<>(
+                voices.size() + FallbackVoices.all().size()
+        );
+        for (VoiceInfo voice : voices) {
+            byShortName.put(voice.getShortName(), voice);
+        }
+        for (VoiceInfo fallback : FallbackVoices.all()) {
+            byShortName.putIfAbsent(fallback.getShortName(), fallback);
+        }
+        return new ArrayList<>(byShortName.values());
     }
 
     private void updateCache(List<VoiceInfo> voices) {
