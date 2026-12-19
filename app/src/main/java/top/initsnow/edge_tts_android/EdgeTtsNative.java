@@ -42,9 +42,18 @@ public final class EdgeTtsNative {
             String voice,
             String rate,
             String volume,
-            String pitch
+            String pitch,
+            int sentencePauseMs
     ) {
-        return nativeBeginSynthesis(requestId, text, voice, rate, volume, pitch);
+        return nativeBeginSynthesis(
+                requestId,
+                text,
+                voice,
+                rate,
+                volume,
+                pitch,
+                sentencePauseMs
+        );
     }
 
     public static String beginSynthesisWithBeatrice(
@@ -54,9 +63,19 @@ public final class EdgeTtsNative {
             String rate,
             String volume,
             String pitch,
-            String beatriceConfigJson
+            String beatriceConfigJson,
+            int sentencePauseMs
     ) {
-        return nativeBeginSynthesisWithBeatrice(requestId, text, voice, rate, volume, pitch, beatriceConfigJson);
+        return nativeBeginSynthesisWithBeatrice(
+                requestId,
+                text,
+                voice,
+                rate,
+                volume,
+                pitch,
+                beatriceConfigJson,
+                sentencePauseMs
+        );
     }
 
     public static String getBeatriceModelInfo(String modelPath) {
@@ -90,7 +109,8 @@ public final class EdgeTtsNative {
             String voice,
             String rate,
             String volume,
-            String pitch
+            String pitch,
+            int sentencePauseMs
     );
 
     private static native String nativeBeginSynthesisWithBeatrice(
@@ -100,7 +120,8 @@ public final class EdgeTtsNative {
             String rate,
             String volume,
             String pitch,
-            String beatriceConfigJson
+            String beatriceConfigJson,
+            int sentencePauseMs
     );
 
     private static native String nativeGetBeatriceModelInfo(String modelPath);

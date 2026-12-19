@@ -14,7 +14,7 @@ use edge_tts_rust::{EdgeTtsClient, SpeakOptions, SynthesisEvent};
 use futures_util::StreamExt;
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{jbyteArray, jstring};
+use jni::sys::{jbyteArray, jint, jstring};
 use std::convert::TryInto;
 use minimp3::{Decoder as Mp3Decoder, Error as Mp3Error};
 use once_cell::sync::Lazy;
@@ -359,14 +359,12 @@ fn float_to_pcm16_soft(sample: f32) -> i16 {
 }
 
 const OUTPUT_SAMPLE_RATE_HZ: u32 = 48_000;
+const MIN_SENTENCE_PAUSE_MS: u32 = 50;
+const MAX_SENTENCE_PAUSE_MS: u32 = 600;
 /// ~-46 dBFS: above decoder dither/ringing, below audible speech onset.
 const SILENCE_THRESHOLD: i16 = 164;
-/// Keep a short natural head/tail around speech so trimmed edges do not click.
+/// Keep a short natural head around speech so trimmed edges do not click.
 const LEADING_SILENCE_MS: u32 = 20;
-const TRAILING_SILENCE_MS: u32 = 50;
-/// Edge Read Aloud bakes ~0.9s of silence between sentences into one request.
-/// Cap that down to a natural reading pause while preserving shorter commas/breaths.
-const MAX_INTERNAL_SILENCE_MS: u32 = 250;
 
 fn samples_for_ms(sample_rate_hz: u32, milliseconds: u32) -> usize {
     (sample_rate_hz as u64 * milliseconds as u64 / 1000) as usize
@@ -377,9 +375,9 @@ fn samples_for_ms(sample_rate_hz: u32, milliseconds: u32) -> usize {
 /// Edge Read Aloud adds roughly 0.15-0.2s of leading silence and ~0.8s of
 /// trailing silence to every synthesis request. Android TTS clients such as
 /// Librera often synthesize sentence-by-sentence, so playing that PCM verbatim
-/// creates an excessive pause after every full stop. This trimmer keeps only a
-/// short head/tail pad and caps long internal silences without buffering the
-/// whole utterance.
+/// creates an excessive pause after every full stop. This trimmer keeps a short
+/// head pad, the configured sentence pause at the tail, and caps long internal
+/// silences to the same configured pause without buffering the whole utterance.
 struct PcmSilenceTrimmer {
     silence_threshold: i16,
     leading_pad_samples: usize,
@@ -390,14 +388,16 @@ struct PcmSilenceTrimmer {
 }
 
 impl PcmSilenceTrimmer {
-    fn new(sample_rate_hz: u32) -> Self {
-        let max_internal_silence_samples = samples_for_ms(sample_rate_hz, MAX_INTERNAL_SILENCE_MS);
+    fn new(sample_rate_hz: u32, sentence_pause_ms: u32) -> Self {
+        let sentence_pause_ms =
+            sentence_pause_ms.clamp(MIN_SENTENCE_PAUSE_MS, MAX_SENTENCE_PAUSE_MS);
+        let sentence_pause_samples = samples_for_ms(sample_rate_hz, sentence_pause_ms);
         Self {
             silence_threshold: SILENCE_THRESHOLD,
             leading_pad_samples: samples_for_ms(sample_rate_hz, LEADING_SILENCE_MS),
-            trailing_pad_samples: samples_for_ms(sample_rate_hz, TRAILING_SILENCE_MS),
-            max_internal_silence_samples,
-            pending_silence: Vec::with_capacity(max_internal_silence_samples),
+            trailing_pad_samples: sentence_pause_samples,
+            max_internal_silence_samples: sentence_pause_samples,
+            pending_silence: Vec::with_capacity(sentence_pause_samples),
             has_speech: false,
         }
     }
@@ -449,10 +449,11 @@ impl<'a> PcmEmitter<'a> {
         request_id: &'a str,
         start: Instant,
         source: &'static str,
+        sentence_pause_ms: u32,
     ) -> Self {
         Self {
             session,
-            trimmer: PcmSilenceTrimmer::new(OUTPUT_SAMPLE_RATE_HZ),
+            trimmer: PcmSilenceTrimmer::new(OUTPUT_SAMPLE_RATE_HZ, sentence_pause_ms),
             first_pcm_logged: false,
             start,
             request_id,
@@ -527,6 +528,7 @@ fn spawn_synthesis_worker(
     volume: String,
     pitch: String,
     beatrice_config: Option<BeatriceConfig>,
+    sentence_pause_ms: u32,
 ) {
     thread::spawn(move || {
         let request_start = Instant::now();
@@ -597,6 +599,7 @@ fn spawn_synthesis_worker(
                     &decoder_request_id,
                     decoder_start,
                     "Beatrice",
+                    sentence_pause_ms,
                 );
 
                 let mut process_samples = |samples: &[f32]| -> Result<(), String> {
@@ -733,6 +736,7 @@ fn spawn_synthesis_worker(
                             &decoder_request_id,
                             decoder_start,
                             "Opus",
+                            sentence_pause_ms,
                         );
                         let iter = WebmIterator::new(reader, &[]);
                         for tag in iter {
@@ -776,6 +780,7 @@ fn spawn_synthesis_worker(
                             &decoder_request_id,
                             decoder_start,
                             "MP3",
+                            sentence_pause_ms,
                         );
                         loop {
                             if decoder_stop.load(Ordering::SeqCst) {
@@ -977,6 +982,7 @@ pub extern "system" fn Java_top_initsnow_edge_1tts_1android_EdgeTtsNative_native
     rate: JString<'_>,
     volume: JString<'_>,
     pitch: JString<'_>,
+    sentence_pause_ms: jint,
 ) -> jstring {
     let result = (|| -> Result<(), String> {
         let request_id = read_java_string(&mut env, request_id)?;
@@ -986,9 +992,23 @@ pub extern "system" fn Java_top_initsnow_edge_1tts_1android_EdgeTtsNative_native
         let volume = read_java_string(&mut env, volume)?;
         let pitch = read_java_string(&mut env, pitch)?;
 
+        let sentence_pause_ms = sentence_pause_ms.clamp(
+            MIN_SENTENCE_PAUSE_MS as jint,
+            MAX_SENTENCE_PAUSE_MS as jint,
+        ) as u32;
         let session = Arc::new(SynthesisSession::new());
         insert_session(request_id.clone(), Arc::clone(&session))?;
-        spawn_synthesis_worker(request_id, session, text, voice, rate, volume, pitch, None);
+        spawn_synthesis_worker(
+            request_id,
+            session,
+            text,
+            voice,
+            rate,
+            volume,
+            pitch,
+            None,
+            sentence_pause_ms,
+        );
         Ok(())
     })();
 
@@ -1010,6 +1030,7 @@ pub extern "system" fn Java_top_initsnow_edge_1tts_1android_EdgeTtsNative_native
     volume: JString<'_>,
     pitch: JString<'_>,
     beatrice_config_json: JString<'_>,
+    sentence_pause_ms: jint,
 ) -> jstring {
     let result = (|| -> Result<(), String> {
         let request_id = read_java_string(&mut env, request_id)?;
@@ -1031,9 +1052,23 @@ pub extern "system" fn Java_top_initsnow_edge_1tts_1android_EdgeTtsNative_native
             None
         };
 
+        let sentence_pause_ms = sentence_pause_ms.clamp(
+            MIN_SENTENCE_PAUSE_MS as jint,
+            MAX_SENTENCE_PAUSE_MS as jint,
+        ) as u32;
         let session = Arc::new(SynthesisSession::new());
         insert_session(request_id.clone(), Arc::clone(&session))?;
-        spawn_synthesis_worker(request_id, session, text, voice, rate, volume, pitch, beatrice_config);
+        spawn_synthesis_worker(
+            request_id,
+            session,
+            text,
+            voice,
+            rate,
+            volume,
+            pitch,
+            beatrice_config,
+            sentence_pause_ms,
+        );
         Ok(())
     })();
 
@@ -1252,6 +1287,7 @@ mod tests {
             "+0%".to_string(),
             "+0Hz".to_string(),
             None,
+            200,
         );
 
         let mut total_bytes = 0;
@@ -1265,11 +1301,11 @@ mod tests {
     }
 
     #[test]
-    fn silence_trimmer_trims_edges_and_caps_internal_pauses() {
+    fn silence_trimmer_uses_configured_sentence_pause() {
         let sample_rate = OUTPUT_SAMPLE_RATE_HZ;
+        let sentence_pause_ms = 300;
         let lead_samples = samples_for_ms(sample_rate, LEADING_SILENCE_MS);
-        let trailing_samples = samples_for_ms(sample_rate, TRAILING_SILENCE_MS);
-        let internal_samples = samples_for_ms(sample_rate, MAX_INTERNAL_SILENCE_MS);
+        let pause_samples = samples_for_ms(sample_rate, sentence_pause_ms);
         let speech_len = samples_for_ms(sample_rate, 100);
         let speech = vec![2_000i16; speech_len];
         // Edge silence is near-zero dither, not always exact zeros.
@@ -1282,7 +1318,7 @@ mod tests {
         input.extend_from_slice(&speech);
         input.extend_from_slice(&long_silence);
 
-        let mut trimmer = PcmSilenceTrimmer::new(sample_rate);
+        let mut trimmer = PcmSilenceTrimmer::new(sample_rate, sentence_pause_ms);
         let mut output = Vec::new();
         for chunk in input.chunks(960) {
             trimmer.process(chunk, &mut output);
@@ -1291,7 +1327,7 @@ mod tests {
 
         assert_eq!(
             output.len(),
-            lead_samples + speech_len + internal_samples + speech_len + trailing_samples
+            lead_samples + speech_len + pause_samples + speech_len + pause_samples
         );
         assert!(output[..lead_samples].iter().all(|&s| s == 1));
         assert!(
@@ -1300,12 +1336,12 @@ mod tests {
                 .all(|&s| s == 2_000)
         );
         assert!(
-            output[lead_samples + speech_len..lead_samples + speech_len + internal_samples]
+            output[lead_samples + speech_len..lead_samples + speech_len + pause_samples]
                 .iter()
                 .all(|&s| s == 1)
         );
         assert!(
-            output[output.len() - trailing_samples..]
+            output[output.len() - pause_samples..]
                 .iter()
                 .all(|&s| s == 1)
         );
@@ -1314,6 +1350,7 @@ mod tests {
     #[test]
     fn silence_trimmer_preserves_short_internal_pauses() {
         let sample_rate = OUTPUT_SAMPLE_RATE_HZ;
+        let sentence_pause_ms = 200;
         let speech = vec![2_000i16; samples_for_ms(sample_rate, 100)];
         let short_pause = vec![0i16; samples_for_ms(sample_rate, 100)];
         let mut input = vec![0i16; samples_for_ms(sample_rate, 500)];
@@ -1322,7 +1359,7 @@ mod tests {
         input.extend_from_slice(&speech);
         input.extend_from_slice(&vec![0i16; samples_for_ms(sample_rate, 500)]);
 
-        let mut trimmer = PcmSilenceTrimmer::new(sample_rate);
+        let mut trimmer = PcmSilenceTrimmer::new(sample_rate, sentence_pause_ms);
         let mut output = Vec::new();
         trimmer.process(&input, &mut output);
         trimmer.finish(&mut output);
@@ -1333,16 +1370,31 @@ mod tests {
                 + speech.len()
                 + short_pause.len()
                 + speech.len()
-                + samples_for_ms(sample_rate, TRAILING_SILENCE_MS)
+                + samples_for_ms(sample_rate, sentence_pause_ms)
         );
     }
 
     #[test]
     fn silence_trimmer_drops_silence_only_audio() {
-        let mut trimmer = PcmSilenceTrimmer::new(OUTPUT_SAMPLE_RATE_HZ);
+        let mut trimmer = PcmSilenceTrimmer::new(OUTPUT_SAMPLE_RATE_HZ, 200);
         let mut output = Vec::new();
         trimmer.process(&vec![1i16; OUTPUT_SAMPLE_RATE_HZ as usize], &mut output);
         trimmer.finish(&mut output);
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn silence_trimmer_clamps_sentence_pause() {
+        let sample_rate = OUTPUT_SAMPLE_RATE_HZ;
+        let low = PcmSilenceTrimmer::new(sample_rate, 0);
+        assert_eq!(
+            low.trailing_pad_samples,
+            samples_for_ms(sample_rate, MIN_SENTENCE_PAUSE_MS)
+        );
+        let high = PcmSilenceTrimmer::new(sample_rate, 10_000);
+        assert_eq!(
+            high.trailing_pad_samples,
+            samples_for_ms(sample_rate, MAX_SENTENCE_PAUSE_MS)
+        );
     }
 }

@@ -25,6 +25,7 @@ import androidx.core.widget.NestedScrollView;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.materialswitch.MaterialSwitch;
+import com.google.android.material.slider.Slider;
 import com.google.android.material.textfield.TextInputEditText;
 
 import org.json.JSONArray;
@@ -49,6 +50,8 @@ public final class MainActivity extends AppCompatActivity {
     private TextInputEditText rateEditText;
     private TextInputEditText volumeEditText;
     private TextInputEditText pitchEditText;
+    private Slider sentencePauseSlider;
+    private TextView sentencePauseValueText;
     private TextInputEditText testTextEditText;
 
     private MaterialSwitch beatriceSwitch;
@@ -99,7 +102,8 @@ public final class MainActivity extends AppCompatActivity {
                         textOf(rateEditText, "+0%"),
                         textOf(volumeEditText, "+0%"),
                         textOf(pitchEditText, "+0Hz"),
-                        textOf(testTextEditText, getString(R.string.default_test_text))
+                        textOf(testTextEditText, getString(R.string.default_test_text)),
+                        sentencePauseMs()
                 );
                 bindSelectedVoice(voiceShortName);
             }
@@ -122,6 +126,8 @@ public final class MainActivity extends AppCompatActivity {
         rateEditText = findViewById(R.id.rateEditText);
         volumeEditText = findViewById(R.id.volumeEditText);
         pitchEditText = findViewById(R.id.pitchEditText);
+        sentencePauseSlider = findViewById(R.id.sentencePauseSlider);
+        sentencePauseValueText = findViewById(R.id.sentencePauseValueText);
         testTextEditText = findViewById(R.id.testTextEditText);
 
         MaterialButton openVoicePickerButton = findViewById(R.id.openVoicePickerButton);
@@ -133,6 +139,22 @@ public final class MainActivity extends AppCompatActivity {
         volumeEditText.setText(engineSettings.getDefaultVolume());
         pitchEditText.setText(engineSettings.getDefaultPitch());
         testTextEditText.setText(engineSettings.getTestText(this));
+
+        sentencePauseSlider.setValueFrom(EngineSettings.MIN_SENTENCE_PAUSE_MS);
+        sentencePauseSlider.setValueTo(EngineSettings.MAX_SENTENCE_PAUSE_MS);
+        sentencePauseSlider.setStepSize(EngineSettings.SENTENCE_PAUSE_STEP_MS);
+        sentencePauseSlider.setLabelFormatter(value ->
+                getString(R.string.sentence_pause_value, Math.round(value)));
+        int sentencePauseMs = engineSettings.getSentencePauseMs();
+        sentencePauseSlider.setValue(sentencePauseMs);
+        updateSentencePauseValue(sentencePauseMs);
+        sentencePauseSlider.addOnChangeListener((slider, value, fromUser) -> {
+            int pauseMs = EngineSettings.normalizeSentencePauseMs(Math.round(value));
+            updateSentencePauseValue(pauseMs);
+            if (fromUser) {
+                engineSettings.setSentencePauseMs(pauseMs);
+            }
+        });
 
         openVoicePickerButton.setOnClickListener(view -> openVoicePicker());
         saveButton.setOnClickListener(view -> {
@@ -240,7 +262,8 @@ public final class MainActivity extends AppCompatActivity {
                 textOf(rateEditText, "+0%"),
                 textOf(volumeEditText, "+0%"),
                 textOf(pitchEditText, "+0Hz"),
-                textOf(testTextEditText, getString(R.string.default_test_text))
+                textOf(testTextEditText, getString(R.string.default_test_text)),
+                sentencePauseMs()
         );
         int selectedSpeakerId = 0;
         int pos = beatriceSpeakerSpinner.getSelectedItemPosition();
@@ -519,6 +542,19 @@ public final class MainActivity extends AppCompatActivity {
         }
         statusCard.setVisibility(View.VISIBLE);
         statusView.setText(status);
+    }
+
+    private void updateSentencePauseValue(int pauseMs) {
+        sentencePauseValueText.setText(getString(R.string.sentence_pause_value, pauseMs));
+    }
+
+    private int sentencePauseMs() {
+        if (sentencePauseSlider == null) {
+            return EngineSettings.DEFAULT_SENTENCE_PAUSE_MS;
+        }
+        return EngineSettings.normalizeSentencePauseMs(
+                Math.round(sentencePauseSlider.getValue())
+        );
     }
 
     private static String textOf(TextInputEditText editText, String fallback) {

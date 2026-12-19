@@ -163,9 +163,11 @@ public final class EdgeTtsService extends TextToSpeechService {
             String pitch = mapPitch(request.getPitch(), settings().getDefaultPitch());
             String volume = settings().getDefaultVolume();
             String beatriceConfigJson = settings().buildBeatriceConfigJson();
+            int sentencePauseMs = settings().getSentencePauseMs();
             logLatency("request=" + requestId
                     + " onSynthesizeText textChars=" + text.length()
                     + " voice=" + selectedVoice
+                    + " sentencePauseMs=" + sentencePauseMs
                     + " beatriceEnabled=" + (beatriceConfigJson != null));
 
             String error = beatriceConfigJson != null
@@ -176,7 +178,8 @@ public final class EdgeTtsService extends TextToSpeechService {
                             rate,
                             volume,
                             pitch,
-                            beatriceConfigJson
+                            beatriceConfigJson,
+                            sentencePauseMs
                     )
                     : EdgeTtsNative.beginSynthesis(
                             requestId,
@@ -184,7 +187,8 @@ public final class EdgeTtsService extends TextToSpeechService {
                             selectedVoice,
                             rate,
                             volume,
-                            pitch
+                            pitch,
+                            sentencePauseMs
                     );
             if (error != null && !error.isEmpty()) {
                 Log.e(TAG, "request=" + requestId + " beginSynthesis error: " + error);

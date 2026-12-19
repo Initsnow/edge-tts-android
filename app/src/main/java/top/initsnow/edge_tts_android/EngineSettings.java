@@ -4,12 +4,18 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 import androidx.preference.PreferenceManager;
+
 public final class EngineSettings {
     public static final String DEFAULT_VOICE_NAME = "zh-CN-XiaoyiNeural";
+    public static final int DEFAULT_SENTENCE_PAUSE_MS = 200;
+    public static final int MIN_SENTENCE_PAUSE_MS = 50;
+    public static final int MAX_SENTENCE_PAUSE_MS = 600;
+    public static final int SENTENCE_PAUSE_STEP_MS = 25;
     private static final String KEY_DEFAULT_VOICE = "default_voice";
     private static final String KEY_RATE = "default_rate";
     private static final String KEY_VOLUME = "default_volume";
     private static final String KEY_PITCH = "default_pitch";
+    private static final String KEY_SENTENCE_PAUSE_MS = "sentence_pause_ms";
     private static final String KEY_TEST_TEXT = "test_text";
     private static final String KEY_BEATRICE_ENABLED = "beatrice_enabled";
     private static final String KEY_BEATRICE_MODEL_PATH = "beatrice_model_path";
@@ -43,6 +49,31 @@ public final class EngineSettings {
 
     public String getDefaultPitch() {
         return sharedPreferences.getString(KEY_PITCH, "+0Hz");
+    }
+
+    public int getSentencePauseMs() {
+        return normalizeSentencePauseMs(
+                sharedPreferences.getInt(KEY_SENTENCE_PAUSE_MS, DEFAULT_SENTENCE_PAUSE_MS)
+        );
+    }
+
+    public void setSentencePauseMs(int sentencePauseMs) {
+        sharedPreferences.edit()
+                .putInt(KEY_SENTENCE_PAUSE_MS, normalizeSentencePauseMs(sentencePauseMs))
+                .apply();
+    }
+
+    public static int normalizeSentencePauseMs(int sentencePauseMs) {
+        int clamped = Math.max(
+                MIN_SENTENCE_PAUSE_MS,
+                Math.min(MAX_SENTENCE_PAUSE_MS, sentencePauseMs)
+        );
+        int rounded = Math.round(clamped / (float) SENTENCE_PAUSE_STEP_MS)
+                * SENTENCE_PAUSE_STEP_MS;
+        return Math.max(
+                MIN_SENTENCE_PAUSE_MS,
+                Math.min(MAX_SENTENCE_PAUSE_MS, rounded)
+        );
     }
 
     public String getTestText(Context context) {
@@ -114,7 +145,8 @@ public final class EngineSettings {
             String rate,
             String volume,
             String pitch,
-            String testText
+            String testText,
+            int sentencePauseMs
     ) {
         sharedPreferences.edit()
                 .putString(KEY_DEFAULT_VOICE, voice)
@@ -122,6 +154,7 @@ public final class EngineSettings {
                 .putString(KEY_VOLUME, volume)
                 .putString(KEY_PITCH, pitch)
                 .putString(KEY_TEST_TEXT, testText)
+                .putInt(KEY_SENTENCE_PAUSE_MS, normalizeSentencePauseMs(sentencePauseMs))
                 .apply();
     }
 
